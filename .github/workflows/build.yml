@@ -32,7 +32,7 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.5'
           coverage: none
           tools: composer:v2
 
@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         operating-system: [ ubuntu-latest, macos-latest, windows-latest ]
-        php: [ '8.1', '8.2', '8.3', '8.4', '8.5' ]
+        php: [ '8.2', '8.3', '8.4', '8.5' ]
         dependencies: [ 'lowest', 'locked' ]
         experimental: [ false ]
 
@@ -107,7 +107,7 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.5'
           coverage: none
           ini-values: phar.readonly=Off
           tools: composer:v2
@@ -132,6 +132,15 @@ jobs:
           ../bin/phing
           php full/phing-$(cat ../etc/VERSION.TXT).phar -v
 
+      - name: Smoke test phar outside the checkout
+        run: |
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp tests/smoke/build.xml "$smoke_dir/build.xml"
+          cp "build/full/phing-$(cat etc/VERSION.TXT).phar" "$smoke_dir/phing.phar"
+          cd "$smoke_dir"
+          php phing.phar -f build.xml
+
   coverage:
     runs-on: ubuntu-latest
     needs:
@@ -147,7 +156,7 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.5'
           coverage: xdebug
           ini-values: xdebug.mode=coverage
 
@@ -194,25 +203,42 @@ jobs:
 
   build_docker_image:
     runs-on: ubuntu-latest
-    if: ${{ github.actor != 'dependabot[bot]' && github.repository_owner == 'phingofficial' && github.event_name != 'pull_request' }}
+    if: ${{ needs.pre_job.outputs.should_skip != 'true' }}
     needs:
+      - pre_job
       - test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Build & upload image
-        uses: elgohr/Publish-Docker-Github-Action@v5
-        with:
-          name: phing/phing
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-          tags: "3.0-nightly"
+      - name: Build image
+        run: docker build --tag phing/phing:3.0-nightly .
+
+      - name: Smoke test image
+        run: |
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp tests/smoke/build.xml "$smoke_dir/build.xml"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$smoke_dir:/smoke" \
+            phing/phing:3.0-nightly -f /smoke/build.xml
+          test "$(cat "$smoke_dir/work/extracted/message.txt")" = 'Hello Phing!'
+
+      - name: Upload tested image
+        if: ${{ github.actor != 'dependabot[bot]' && github.repository_owner == 'phingofficial' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          trap 'docker logout' EXIT
+          printf '%s' "$DOCKER_PASSWORD" | docker login --username "$DOCKER_USERNAME" --password-stdin
+          docker push phing/phing:3.0-nightly
 
   notify:
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'phingofficial' }}
+    if: ${{ always() && github.repository_owner == 'phingofficial' && needs.pre_job.outputs.should_skip != 'true' }}
     needs:
+      - pre_job
       - static_code_analysis
       - test
       - build_phar
@@ -230,9 +256,10 @@ jobs:
               username: 'action-slack',
               icon_emoji: ':octocat:',
               attachments: [{
-                color: '${{ job.status }}' === 'success' ? 'good' : '${{ job.status }}' === 'failure' ? 'danger' : 'warning',
-                text: `${process.env.AS_WORKFLOW}\n${process.env.AS_JOB} (${process.env.AS_COMMIT}) of ${process.env.AS_REPO}@${process.env.AS_REF} by ${process.env.AS_AUTHOR} succeeded in ${process.env.AS_TOOK}`,
+                color: process.env.BUILD_STATUS === 'success' ? 'good' : process.env.BUILD_STATUS === 'failure' ? 'danger' : 'warning',
+                text: `${process.env.AS_WORKFLOW}\n${process.env.AS_JOB} (${process.env.AS_COMMIT}) of ${process.env.AS_REPO}@${process.env.AS_REF} by ${process.env.AS_AUTHOR}: ${process.env.BUILD_STATUS} in ${process.env.AS_TOOK}`,
               }]
             }
         env:
+          BUILD_STATUS: ${{ contains(needs.*.result, 'failure') && 'failure' || contains(needs.*.result, 'cancelled') && 'cancelled' || 'success' }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL_BUILDS }}
